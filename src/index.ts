@@ -15,6 +15,10 @@ const log = (event: string, metadata: Record<string, unknown>) => {
   }));
 };
 
+const serializeError = (error: unknown) => error instanceof Error
+  ? { error: error.message, errorType: error.name }
+  : { error: String(error), errorType: 'UnknownError' };
+
 const getResponseMetadata = (response: HTTPResponse | null, requestedUrl: string, finalUrl: string) => {
   if (!response) {
     return {
@@ -60,13 +64,16 @@ app.use((req, res, next) => {
 app.get('/scrape', async (req, res) => {
   const url = String(req.query.url || '');
   const wait = Number(req.query.wait || 0);
+  const startedAt = Date.now();
 
   if (!url) {
-    return res.status(400).json({ error: 'Brakuje parametru url' });
+    return res.status(400).json({ success: false, error: 'Brakuje parametru url' });
   }
 
+  let browser;
+
   try {
-    const browser = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+    browser = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox'] });
     const page = await browser.newPage();
     await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36');
     const response = await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
@@ -93,9 +100,29 @@ app.get('/scrape', async (req, res) => {
       };
     });
     const finalUrl = page.url();
-    log('browser_response', getResponseMetadata(response, url, finalUrl));
-    await browser.close();
+
+    const browserStatus = response?.status() ?? null;
+    const success = browserStatus !== null && browserStatus >= 200 && browserStatus < 400;
+    const responseMetadata = getResponseMetadata(response, url, finalUrl);
+
+    log('scrape_result', {
+      success,
+      ...responseMetadata,
+      durationMs: Date.now() - startedAt,
+      ...(success ? {} : { error: `Strona docelowa odpowiedziała statusem HTTP ${browserStatus ?? 'brak'}` }),
+    });
+
+    if (!success) {
+      return res.status(502).json({
+        success: false,
+        error: 'Nie udało się pobrać strony',
+        details: `Strona docelowa odpowiedziała statusem HTTP ${browserStatus ?? 'brak'}`,
+        metadata: responseMetadata,
+      });
+    }
+
     res.json({
+      success: true,
       html: content,
       metadata: {
         requestedUrl: url,
@@ -106,13 +133,18 @@ app.get('/scrape', async (req, res) => {
       },
     });
   } catch (error) {
+    const errorDetails = serializeError(error);
     console.error(JSON.stringify({
       timestamp: new Date().toISOString(),
-      event: 'scrape_error',
+      event: 'scrape_result',
+      success: false,
       requestedUrl: url,
-      error: String(error),
+      ...errorDetails,
+      durationMs: Date.now() - startedAt,
     }));
-    res.status(500).json({ error: 'Nie udało się pobrać strony', details: String(error) });
+    res.status(500).json({ success: false, error: 'Nie udało się pobrać strony', details: errorDetails.error });
+  } finally {
+    if (browser) await browser.close();
   }
 });
 
