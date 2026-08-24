@@ -1,10 +1,61 @@
 import express from 'express';
 import puppeteer from 'puppeteer';
+import type { HTTPResponse } from 'puppeteer';
 
 const app = express();
 const port = process.env.PORT ? Number(process.env.PORT) : 3000;
 
 app.use(express.json());
+
+const log = (event: string, metadata: Record<string, unknown>) => {
+  console.log(JSON.stringify({
+    timestamp: new Date().toISOString(),
+    event,
+    ...metadata,
+  }));
+};
+
+const getResponseMetadata = (response: HTTPResponse | null, requestedUrl: string, finalUrl: string) => {
+  if (!response) {
+    return {
+      requestedUrl,
+      finalUrl,
+      status: null,
+    };
+  }
+
+  const headers = response.headers();
+
+  return {
+    requestedUrl,
+    finalUrl,
+    responseUrl: response.url(),
+    status: response.status(),
+    statusText: response.statusText(),
+    contentType: headers['content-type'] || null,
+    contentLength: headers['content-length'] || null,
+    cacheControl: headers['cache-control'] || null,
+    fromCache: response.fromCache(),
+    remoteAddress: response.remoteAddress(),
+  };
+};
+
+app.use((req, res, next) => {
+  const startedAt = Date.now();
+
+  res.on('finish', () => {
+    log('http_response', {
+      method: req.method,
+      url: req.originalUrl,
+      status: res.statusCode,
+      contentType: res.getHeader('content-type') || null,
+      contentLength: res.getHeader('content-length') || null,
+      durationMs: Date.now() - startedAt,
+    });
+  });
+
+  next();
+});
 
 app.get('/scrape', async (req, res) => {
   const url = String(req.query.url || '');
@@ -42,6 +93,7 @@ app.get('/scrape', async (req, res) => {
       };
     });
     const finalUrl = page.url();
+    log('browser_response', getResponseMetadata(response, url, finalUrl));
     await browser.close();
     res.json({
       html: content,
@@ -54,7 +106,12 @@ app.get('/scrape', async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Błąd podczas scrapowania:', error);
+    console.error(JSON.stringify({
+      timestamp: new Date().toISOString(),
+      event: 'scrape_error',
+      requestedUrl: url,
+      error: String(error),
+    }));
     res.status(500).json({ error: 'Nie udało się pobrać strony', details: String(error) });
   }
 });
@@ -73,12 +130,18 @@ app.post('/execute', async (req, res) => {
     browser = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox'] });
     const page = await browser.newPage();
     await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36');
-    await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
+    const response = await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
     const result = await page.evaluate((code) => eval(code), script);
+    log('browser_response', getResponseMetadata(response, url, page.url()));
     await browser.close();
     res.json({ result });
   } catch (error) {
-    console.error('Błąd podczas wykonywania skryptu:', error);
+    console.error(JSON.stringify({
+      timestamp: new Date().toISOString(),
+      event: 'execute_error',
+      requestedUrl: url,
+      error: String(error),
+    }));
     if (browser) await browser.close();
     res.status(500).json({ error: 'Nie udało się wykonać skryptu', details: String(error) });
   }
