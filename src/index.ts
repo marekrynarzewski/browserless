@@ -1,9 +1,103 @@
 import express from 'express';
-import puppeteer from 'puppeteer';
-import type { HTTPResponse } from 'puppeteer';
+import puppeteer from 'puppeteer-extra';
+import StealthPlugin from 'puppeteer-extra-plugin-stealth';
+import type { Browser, HTTPResponse, Page } from 'puppeteer';
+
+puppeteer.use(StealthPlugin());
 
 const app = express();
 const port = process.env.PORT ? Number(process.env.PORT) : 3000;
+const browserProfile = process.env.BROWSER_PROFILE || `/tmp/browserless-profile-${process.pid}`;
+const chromeExecutable = process.env.CHROME_EXECUTABLE || '/usr/bin/google-chrome';
+const headless = process.env.HEADLESS === 'false' ? false : 'new';
+
+let sharedBrowser: Browser | null = null;
+
+const getBrowser = async () => {
+  if (sharedBrowser?.connected) return sharedBrowser;
+
+  sharedBrowser = await puppeteer.launch({
+    headless,
+    executablePath: chromeExecutable,
+    userDataDir: browserProfile,
+    ignoreDefaultArgs: ['--enable-automation'],
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-blink-features=AutomationControlled',
+      '--disable-dev-shm-usage',
+      '--lang=pl-PL,pl,en-US,en',
+      '--window-size=1365,768',
+    ],
+  });
+
+  sharedBrowser.on('disconnected', () => {
+    sharedBrowser = null;
+  });
+
+  return sharedBrowser;
+};
+
+const preparePage = async (page: Page) => {
+  const browserUserAgent = await page.browser().userAgent();
+  const userAgent = browserUserAgent.replace('HeadlessChrome/', 'Chrome/');
+
+  await page.setUserAgent(userAgent);
+  await page.setViewport({ width: 1365, height: 768, deviceScaleFactor: 1 });
+  await page.setExtraHTTPHeaders({
+    'Accept-Language': 'pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7',
+  });
+
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    Object.defineProperty(navigator, 'languages', { get: () => ['pl-PL', 'pl', 'en-US', 'en'] });
+    Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+    Object.defineProperty(navigator, 'plugins', {
+      get: () => [
+        { name: 'Chrome PDF Plugin' },
+        { name: 'Chrome PDF Viewer' },
+        { name: 'Native Client' },
+      ],
+    });
+    Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+  });
+};
+
+const isCloudflareChallenge = async (page: Page, response: HTTPResponse | null) => {
+  if (response?.status() === 403 && response.headers()['cf-mitigated'] === 'challenge') return true;
+
+  return page.evaluate(() => {
+    const title = document.title.toLowerCase();
+    const text = document.body?.innerText?.toLowerCase() || '';
+    return title.includes('just a moment')
+      || text.includes('performing security verification')
+      || Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"]'));
+  });
+};
+
+const navigate = async (page: Page, url: string) => {
+  const target = new URL(url);
+
+  // Wejscie przez strone glowna pozwala zachowac cookies i kontekst nawigacji
+  // przed otwarciem linku sledzacego /away/.
+  if (target.hostname.endsWith('jooble.org') && target.pathname.startsWith('/away/')) {
+    await page.goto(`${target.protocol}//${target.hostname}/`, {
+      waitUntil: 'domcontentloaded',
+      timeout: 30000,
+    });
+    await new Promise(resolve => setTimeout(resolve, 1500));
+  }
+
+  let response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+
+  if (await isCloudflareChallenge(page, response)) {
+    await new Promise(resolve => setTimeout(resolve, 8000));
+    response = await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
+  }
+
+  await page.waitForNetworkIdle({ idleTime: 750, timeout: 10000 }).catch(() => undefined);
+  return response;
+};
 
 app.use(express.json());
 
@@ -70,13 +164,13 @@ app.get('/scrape', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Brakuje parametru url' });
   }
 
-  let browser;
+  let page: Page | null = null;
 
   try {
-    browser = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox'] });
-    const page = await browser.newPage();
-    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36');
-    const response = await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
+    const browser = await getBrowser();
+    page = await browser.newPage();
+    await preparePage(page);
+    const response = await navigate(page, url);
     if (wait > 0) {
       await new Promise(resolve => setTimeout(resolve, wait));
     }
@@ -144,7 +238,7 @@ app.get('/scrape', async (req, res) => {
     }));
     res.status(500).json({ success: false, error: 'Nie udało się pobrać strony', details: errorDetails.error });
   } finally {
-    if (browser) await browser.close();
+    if (page) await page.close();
   }
 });
 
@@ -156,16 +250,15 @@ app.post('/execute', async (req, res) => {
     return res.status(400).json({ error: 'Brakuje parametru script' });
   }
 
-  let browser;
+  let page: Page | null = null;
 
   try {
-    browser = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox'] });
-    const page = await browser.newPage();
-    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36');
-    const response = await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
+    const browser = await getBrowser();
+    page = await browser.newPage();
+    await preparePage(page);
+    const response = await navigate(page, url);
     const result = await page.evaluate((code) => eval(code), script);
     log('browser_response', getResponseMetadata(response, url, page.url()));
-    await browser.close();
     res.json({ result });
   } catch (error) {
     console.error(JSON.stringify({
@@ -174,7 +267,7 @@ app.post('/execute', async (req, res) => {
       requestedUrl: url,
       error: String(error),
     }));
-    if (browser) await browser.close();
+    if (page) await page.close();
     res.status(500).json({ error: 'Nie udało się wykonać skryptu', details: String(error) });
   }
 });
