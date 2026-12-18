@@ -11,12 +11,12 @@ const browserProfile = process.env.BROWSER_PROFILE || `/tmp/browserless-profile-
 const chromeExecutable = process.env.CHROME_EXECUTABLE || '/usr/bin/google-chrome';
 const headless = process.env.HEADLESS === 'false' ? false : 'new';
 
-let sharedBrowser: Browser | null = null;
+let browserPromise: Promise<Browser> | null = null;
 
-const getBrowser = async () => {
-  if (sharedBrowser?.connected) return sharedBrowser;
-
-  sharedBrowser = await puppeteer.launch({
+// Wspólna obietnica uruchomienia: równoległe żądania (np. kilka kategorii
+// z n8n naraz) nie mogą startować kilku Chrome'ów na tym samym profilu.
+const launchBrowser = async () => {
+  const browser = await puppeteer.launch({
     headless,
     executablePath: chromeExecutable,
     userDataDir: browserProfile,
@@ -31,11 +31,24 @@ const getBrowser = async () => {
     ],
   });
 
-  sharedBrowser.on('disconnected', () => {
-    sharedBrowser = null;
+  browser.on('disconnected', () => {
+    browserPromise = null;
   });
 
-  return sharedBrowser;
+  return browser;
+};
+
+const getBrowser = async () => {
+  if (browserPromise) {
+    const browser = await browserPromise.catch(() => null);
+    if (browser?.connected) return browser;
+  }
+
+  browserPromise = launchBrowser();
+  browserPromise.catch(() => {
+    browserPromise = null;
+  });
+  return browserPromise;
 };
 
 const preparePage = async (page: Page) => {
@@ -48,55 +61,96 @@ const preparePage = async (page: Page) => {
     'Accept-Language': 'pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7',
   });
 
-  await page.evaluateOnNewDocument(() => {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    Object.defineProperty(navigator, 'languages', { get: () => ['pl-PL', 'pl', 'en-US', 'en'] });
-    Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
-    Object.defineProperty(navigator, 'plugins', {
-      get: () => [
-        { name: 'Chrome PDF Plugin' },
-        { name: 'Chrome PDF Viewer' },
-        { name: 'Native Client' },
-      ],
-    });
-    Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
-  });
+  // Bez ręcznych nadpisań navigator.* (platform, plugins itd.): plugin stealth
+  // robi to spójnie, a niespójny fingerprint (np. platform=Win32 przy UA z
+  // Linuksa) sprawia, że Cloudflare odrzuca cf_clearance przy kolejnych żądaniach.
 };
 
-const isCloudflareChallenge = async (page: Page, response: HTTPResponse | null) => {
-  if (response?.status() === 403 && response.headers()['cf-mitigated'] === 'challenge') return true;
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-  return page.evaluate(() => {
-    const title = document.title.toLowerCase();
-    const text = document.body?.innerText?.toLowerCase() || '';
-    return title.includes('just a moment')
-      || text.includes('performing security verification')
-      || Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"]'));
-  });
+const CHALLENGE_TIMEOUT_MS = Number(process.env.CHALLENGE_TIMEOUT_MS || 25000);
+
+// Sprawdza wyłącznie stan DOM. W trakcie przekierowania kontekst strony
+// bywa niszczony; wtedy traktujemy stronę jako nadal "w trakcie" challenge.
+const isChallengePage = (page: Page) => page.evaluate(() => {
+  const title = document.title.toLowerCase();
+  const text = document.body?.innerText?.toLowerCase() || '';
+  return title.includes('just a moment')
+    || title.includes('chwileczkę')
+    || text.includes('performing security verification')
+    || text.includes('checking your browser')
+    || Boolean(document.querySelector('#challenge-form, #challenge-running, iframe[src*="challenges.cloudflare.com"]'));
+}).catch(() => true);
+
+const isChallengeResponse = (response: HTTPResponse | null) => Boolean(
+  response
+  && [403, 429, 503].includes(response.status())
+  && (response.headers()['cf-mitigated'] === 'challenge' || response.headers()['server'] === 'cloudflare'),
+);
+
+// Cloudflare sam przechodzi challenge i przeładowuje stronę. Reload z naszej
+// strony restartuje go od zera, więc tylko czekamy. Za rozwiązany uznajemy go
+// dopiero, gdy przyszedł dokument bez błędu i DOM nie jest już stroną
+// challenge (w trakcie przekierowań bywa chwila z pustą stroną).
+const waitForChallenge = async (
+  page: Page,
+  getLastResponse: () => HTTPResponse | null,
+  timeoutMs: number,
+) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(1000);
+    const status = getLastResponse()?.status() ?? 0;
+    if (status >= 200 && status < 400 && !(await isChallengePage(page))) return true;
+  }
+  return false;
 };
 
-const navigate = async (page: Page, url: string) => {
+type NavigationResult = {
+  response: HTTPResponse | null;
+  challengeSolved: boolean | null; // null = nie było challenge
+};
+
+const navigate = async (page: Page, url: string): Promise<NavigationResult> => {
   const target = new URL(url);
 
-  // Wejscie przez strone glowna pozwala zachowac cookies i kontekst nawigacji
-  // przed otwarciem linku sledzacego /away/.
-  if (target.hostname.endsWith('jooble.org') && target.pathname.startsWith('/away/')) {
-    await page.goto(`${target.protocol}//${target.hostname}/`, {
-      waitUntil: 'domcontentloaded',
-      timeout: 30000,
-    });
-    await new Promise(resolve => setTimeout(resolve, 1500));
+  // Ostatnia odpowiedź dokumentu w głównej ramce: po przejściu challenge to
+  // ona (a nie pierwsza 403) mówi, co faktycznie się załadowało.
+  let lastDocumentResponse: HTTPResponse | null = null;
+  const onResponse = (response: HTTPResponse) => {
+    const request = response.request();
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      lastDocumentResponse = response;
+    }
+  };
+  page.on('response', onResponse);
+
+  try {
+    // Wejscie przez strone glowna pozwala zachowac cookies i kontekst nawigacji
+    // przed otwarciem linku sledzacego /away/.
+    if (target.hostname.endsWith('jooble.org') && target.pathname.startsWith('/away/')) {
+      await page.goto(`${target.protocol}//${target.hostname}/`, {
+        waitUntil: 'domcontentloaded',
+        timeout: 30000,
+      });
+      await sleep(1500);
+    }
+
+    const initial = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    lastDocumentResponse = initial ?? lastDocumentResponse;
+
+    let challengeSolved: boolean | null = null;
+    if (isChallengeResponse(initial) || await isChallengePage(page)) {
+      log('challenge_detected', { requestedUrl: url, status: initial?.status() ?? null });
+      challengeSolved = await waitForChallenge(page, () => lastDocumentResponse, CHALLENGE_TIMEOUT_MS);
+      log('challenge_result', { requestedUrl: url, solved: challengeSolved });
+    }
+
+    await page.waitForNetworkIdle({ idleTime: 500, timeout: 5000 }).catch(() => undefined);
+    return { response: lastDocumentResponse, challengeSolved };
+  } finally {
+    page.off('response', onResponse);
   }
-
-  let response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-
-  if (await isCloudflareChallenge(page, response)) {
-    await new Promise(resolve => setTimeout(resolve, 8000));
-    response = await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
-  }
-
-  await page.waitForNetworkIdle({ idleTime: 750, timeout: 10000 }).catch(() => undefined);
-  return response;
 };
 
 app.use(express.json());
@@ -155,13 +209,27 @@ app.use((req, res, next) => {
   next();
 });
 
+const closePage = async (page: Page | null) => {
+  if (page && !page.isClosed()) await page.close().catch(() => undefined);
+};
+
+const MAX_WAIT_MS = 30000;
+
 app.get('/scrape', async (req, res) => {
   const url = String(req.query.url || '');
-  const wait = Number(req.query.wait || 0);
+  const wait = Math.min(Math.max(Number(req.query.wait) || 0, 0), MAX_WAIT_MS);
+  // format=html zwraca surowy HTML (np. dla n8n z responseFormat: text);
+  // domyślnie zwracany jest JSON jak dotąd.
+  const asHtml = String(req.query.format || '').toLowerCase() === 'html';
   const startedAt = Date.now();
 
   if (!url) {
     return res.status(400).json({ success: false, error: 'Brakuje parametru url' });
+  }
+  try {
+    new URL(url);
+  } catch {
+    return res.status(400).json({ success: false, error: 'Nieprawidłowy parametr url' });
   }
 
   let page: Page | null = null;
@@ -170,11 +238,11 @@ app.get('/scrape', async (req, res) => {
     const browser = await getBrowser();
     page = await browser.newPage();
     await preparePage(page);
-    const response = await navigate(page, url);
-    if (wait > 0) {
-      await new Promise(resolve => setTimeout(resolve, wait));
-    }
+    const { response, challengeSolved } = await navigate(page, url);
+    if (wait > 0) await sleep(wait);
+
     const content = await page.content();
+    const finalUrl = page.url();
     const metadata = await page.evaluate(() => {
       const getMeta = (selector: string) => document.querySelector<HTMLMetaElement>(selector)?.content || null;
       const getLink = (selector: string) => document.querySelector<HTMLLinkElement>(selector)?.href || null;
@@ -193,26 +261,40 @@ app.get('/scrape', async (req, res) => {
         twitterImage: getMeta('meta[name="twitter:image"]'),
       };
     });
-    const finalUrl = page.url();
 
-    const browserStatus = response?.status() ?? null;
-    const success = browserStatus !== null && browserStatus >= 200 && browserStatus < 400;
-    const responseMetadata = getResponseMetadata(response, url, finalUrl);
+    const status = response?.status() ?? null;
+    const responseMetadata = { ...getResponseMetadata(response, url, finalUrl), challengeSolved };
+
+    let failure: string | null = null;
+    if (challengeSolved === false) {
+      failure = `Nie udało się przejść zabezpieczenia Cloudflare w ${CHALLENGE_TIMEOUT_MS} ms`;
+    } else if (status === null || status < 200 || status >= 400) {
+      failure = `Strona docelowa odpowiedziała statusem HTTP ${status ?? 'brak'}`;
+    }
 
     log('scrape_result', {
-      success,
+      success: !failure,
       ...responseMetadata,
+      htmlLength: content.length,
       durationMs: Date.now() - startedAt,
-      ...(success ? {} : { error: `Strona docelowa odpowiedziała statusem HTTP ${browserStatus ?? 'brak'}` }),
+      ...(failure ? { error: failure } : {}),
     });
 
-    if (!success) {
+    if (failure) {
       return res.status(502).json({
         success: false,
         error: 'Nie udało się pobrać strony',
-        details: `Strona docelowa odpowiedziała statusem HTTP ${browserStatus ?? 'brak'}`,
+        details: failure,
         metadata: responseMetadata,
       });
+    }
+
+    if (asHtml) {
+      res.set({
+        'X-Final-Url': encodeURI(finalUrl),
+        'X-Target-Status': String(status),
+      });
+      return res.type('html').send(content);
     }
 
     res.json({
@@ -221,7 +303,8 @@ app.get('/scrape', async (req, res) => {
       metadata: {
         requestedUrl: url,
         finalUrl,
-        status: response?.status() || null,
+        status,
+        challengeSolved,
         ...metadata,
         ogUrl: metadata.ogUrl || finalUrl,
       },
@@ -238,13 +321,13 @@ app.get('/scrape', async (req, res) => {
     }));
     res.status(500).json({ success: false, error: 'Nie udało się pobrać strony', details: errorDetails.error });
   } finally {
-    if (page) await page.close();
+    await closePage(page);
   }
 });
 
 app.post('/execute', async (req, res) => {
-  const url = String(req.body.url || 'about:blank');
-  const script = String(req.body.script || '');
+  const url = String(req.body?.url || 'about:blank');
+  const script = String(req.body?.script || '');
 
   if (!script) {
     return res.status(400).json({ error: 'Brakuje parametru script' });
@@ -256,19 +339,21 @@ app.post('/execute', async (req, res) => {
     const browser = await getBrowser();
     page = await browser.newPage();
     await preparePage(page);
-    const response = await navigate(page, url);
+    const { response } = await navigate(page, url);
     const result = await page.evaluate((code) => eval(code), script);
     log('browser_response', getResponseMetadata(response, url, page.url()));
     res.json({ result });
   } catch (error) {
+    const errorDetails = serializeError(error);
     console.error(JSON.stringify({
       timestamp: new Date().toISOString(),
       event: 'execute_error',
       requestedUrl: url,
-      error: String(error),
+      ...errorDetails,
     }));
-    if (page) await page.close();
-    res.status(500).json({ error: 'Nie udało się wykonać skryptu', details: String(error) });
+    res.status(500).json({ error: 'Nie udało się wykonać skryptu', details: errorDetails.error });
+  } finally {
+    await closePage(page);
   }
 });
 

@@ -1,0 +1,31 @@
+# Browserless (scraper dla n8n) — tryb samodzielny.
+# W portfolio używana jest nakładka bitbucket/builds/browserless/docker-compose-portfolio.yaml,
+# która zdejmuje port z hosta i podpina usługę do sieci portfolio_edge/portfolio_app.
+#
+# Port domyślnie tylko na 127.0.0.1: /execute wykonuje dowolny JS w przeglądarce,
+# więc usługi nie wolno wystawiać publicznie.
+name: browserless
+
+services:
+  browserless:
+    build: .
+    image: browserless-microservice:latest
+    hostname: browserless
+    init: true
+    restart: unless-stopped
+    environment:
+      CHALLENGE_TIMEOUT_MS: ${CHALLENGE_TIMEOUT_MS:-25000}
+    ports:
+      - "${BROWSERLESS_BIND_IP:-127.0.0.1}:${BROWSERLESS_PORT:-3010}:3000"
+    volumes:
+      - profile:/data
+    shm_size: 256m
+    mem_limit: ${BROWSERLESS_MEM_LIMIT:-1g}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  profile:
