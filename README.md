@@ -4,7 +4,9 @@ Mały serwis HTTP (Node.js + TypeScript + Puppeteer), który otwiera stronę w p
 
 - Do Puppeteera podpięty jest `puppeteer-extra-plugin-stealth`.
 - Serwis czeka, aż kontrola Cloudflare („Just a moment…”) przejdzie sama. Nie przeładowuje strony, bo to restartuje kontrolę.
-- Jedna współdzielona przeglądarka obsługuje wiele żądań naraz, każde w osobnej karcie.
+- Jedna współdzielona przeglądarka otwiera każde żądanie w osobnej karcie, najwyżej `MAX_CONCURRENT_PAGES` naraz. Pozostałe czekają w kolejce.
+- Gdy klient się rozłączy (np. timeout w n8n), jego żądanie wypada z kolejki, a otwarta karta jest zamykana.
+- Bezczynna przeglądarka zamyka się po `BROWSER_IDLE_MS` i startuje przy następnym żądaniu.
 - Trwały profil przeglądarki (`BROWSER_PROFILE`) zachowuje ciasteczko `cf_clearance` między żądaniami i restartami.
 
 > ⚠️ `POST /execute` wykonuje dowolny JavaScript w przeglądarce. Nie wystawiaj usługi publicznie. W Dockerze port jest domyślnie przypięty do `127.0.0.1`, a w portfolio nie ma go wcale.
@@ -76,6 +78,10 @@ Prosta odpowiedź tekstowa: sprawdza, czy serwis działa. Używa jej healthcheck
 | `CHROME_EXECUTABLE` | `/usr/bin/google-chrome` | ścieżka do Chrome |
 | `HEADLESS` | tryb headless | `false` uruchamia okno przeglądarki (przydatne do debugowania) |
 | `CHALLENGE_TIMEOUT_MS` | `25000` | ile maksymalnie czekać na przejście kontroli Cloudflare |
+| `MAX_CONCURRENT_PAGES` | `2` | ile kart może być otwartych naraz |
+| `BROWSER_IDLE_MS` | `120000` | po jakim czasie bezczynności zamknąć Chrome; `0` wyłącza |
+
+W Dockerze wartości ustawia się w `.env`. Wzór z zalecanymi wartościami: `cp .env.dist .env`.
 
 Tylko dla `docker-compose.yml`:
 
@@ -125,7 +131,8 @@ W węźle HTTP Request:
 - **URL:** `http://browserless:3000/scrape`, gdy n8n jest w sieci `portfolio_edge`. W trybie samodzielnym z n8n w Dockerze: `http://host.docker.internal:3010/scrape`.
 - **Query:** `url` = `{{ $json.url }}`, `format` = `html`
 - **Response format:** `Text`, czyli HTML trafia do `$json.data`.
-- **Timeout:** około 60000 ms. Pierwsze wejście z kontrolą Cloudflare trwa 5–10 s, a przy kilku żądaniach naraz dłużej.
+- **Timeout:** około 60000 ms. Pierwsze wejście z kontrolą Cloudflare trwa 5–10 s. Czekanie w kolejce też się wlicza.
+- **Batching:** przy wielu adresach ustaw *Options → Batching* na 1 element z odstępem 1000 ms. Bez tego n8n wysyła wszystkie żądania naraz i te z końca kolejki przekroczą timeout.
 
 ## Logi
 
@@ -136,6 +143,7 @@ Serwis pisze na stdout po jednym JSON-ie na linię. Rodzaje zdarzeń:
 | `http_response` | każde żądanie do serwisu |
 | `scrape_result` | wynik pobierania: status, `finalUrl`, `htmlLength`, czas, błąd |
 | `challenge_detected`, `challenge_result` | wykrycie kontroli Cloudflare i to, czy przeszła |
+| `browser_idle_closed` | zamknięcie bezczynnej przeglądarki |
 | `browser_response`, `execute_error` | `/execute` |
 
 ## Uwagi o Cloudflare

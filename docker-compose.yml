@@ -15,6 +15,8 @@ services:
     restart: unless-stopped
     environment:
       CHALLENGE_TIMEOUT_MS: ${CHALLENGE_TIMEOUT_MS:-25000}
+      MAX_CONCURRENT_PAGES: ${MAX_CONCURRENT_PAGES:-2}
+      BROWSER_IDLE_MS: ${BROWSER_IDLE_MS:-120000}
     ports:
       - "${BROWSERLESS_BIND_IP:-127.0.0.1}:${BROWSERLESS_PORT:-3010}:3000"
     volumes:
